@@ -8429,6 +8429,106 @@ mod tests {
         }
     }
 
+    /// The filter decides which rows a `ROW_ID()` or timestamp scan decodes, and
+    /// the answer stays the one a scan of every row gives.
+    #[tokio::test]
+    async fn a_filtered_row_id_scan_reads_the_matching_rows_only() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE rf (id INT, tag VARCHAR, n INT, note VARCHAR);")
+            .await
+            .unwrap();
+        for i in 0..40 {
+            let n = if i % 5 == 0 {
+                "NULL".into()
+            } else {
+                (i % 3).to_string()
+            };
+            e.execute(&format!(
+                "INSERT INTO rf VALUES ({i}, 'tag{}', {n}, 'note {i}');",
+                i % 8
+            ))
+            .await
+            .unwrap();
+        }
+        let filters = [
+            "tag = 'tag5'",
+            "tag = 'tag5' AND (NOT (note != 'note 13'))",
+            "tag IN ('tag1', 'tag2') OR n = 2",
+            "n IS NULL",
+            "NOT (n = 1)",
+            "note LIKE '%3'",
+            "id >= 10 AND id < 20",
+            "char_length(tag) > 3 AND n = 0",
+            "tag = 'none'",
+        ];
+        let older = e.txn.begin_visible_snapshot();
+        let mut before = Vec::new();
+        for stage in ["buffered", "written", "changed", "indexed", "compacted"] {
+            match stage {
+                "written" => e.flush().await.unwrap(),
+                "changed" => {
+                    for sql in [
+                        "DELETE FROM rf WHERE id = 13;",
+                        "UPDATE rf SET tag = 'tag5' WHERE id = 11;",
+                        "INSERT INTO rf VALUES (40, 'tag5', 2, 'note 40');",
+                    ] {
+                        e.execute(sql).await.unwrap();
+                    }
+                    e.flush().await.unwrap();
+                }
+                "indexed" => {
+                    e.execute("CREATE INDEX rf_tag ON rf (tag) USING SECONDARY;")
+                        .await
+                        .unwrap();
+                }
+                "compacted" => e.compact_all_segments("default_db.rf").await.unwrap(),
+                _ => {}
+            }
+            for (at, filter) in filters.iter().enumerate() {
+                let query =
+                    |items: &str, tail: &str| format!("SELECT {items} FROM rf {tail} ORDER BY id;");
+                let filtered = query("id, note, ROW_ID()", &format!("WHERE {filter}"));
+                let ids = rows(&e, &query("id", &format!("WHERE {filter}")))
+                    .await
+                    .concat();
+                let mut want = rows(&e, &query("id, note, ROW_ID()", "")).await;
+                want.retain(|row| ids.contains(&row[0]));
+                assert_eq!(rows(&e, &filtered).await, want, "{filter}, {stage}");
+                if stage == "buffered" {
+                    before.push(want);
+                } else if stage != "compacted" && !filter.contains('(') && !filter.contains("LIKE")
+                {
+                    // An older statement keeps its rows. The merged index names
+                    // no row deleted since, and a filter without a mask reads
+                    // every row, so both are left out.
+                    let got =
+                        crate::engine::state::with_read_ts_override_async(older.begin_ts, async {
+                            rows(&e, &filtered).await
+                        })
+                        .await;
+                    assert_eq!(got, before[at], "{filter}, {stage}, older snapshot");
+                }
+            }
+            for items in ["note, ROW_ID()", "note, CREATE_TIMESTAMP()"] {
+                let sql = format!("SELECT {items} FROM rf WHERE tag = 'tag4' ORDER BY id LIMIT 2;");
+                let plan = e
+                    .prepare_plan_inputs(
+                        &parser::parse_one(&sql).unwrap(),
+                        &mut Default::default(),
+                        true,
+                        Some(2),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(plan.override_rows.unwrap().len(), 5, "{sql} {stage}");
+            }
+        }
+    }
+
     /// The IN fast path decodes the predicate column for a snapshot and then
     /// point-fetches the matched rows. That point fetch must use the same
     /// snapshot visibility as the projected scan: a row deleted after the
