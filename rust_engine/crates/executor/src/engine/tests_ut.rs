@@ -8497,6 +8497,10 @@ mod tests {
                 let mut want = rows(&e, &query("id, note, ROW_ID()", "")).await;
                 want.retain(|row| ids.contains(&row[0]));
                 assert_eq!(rows(&e, &filtered).await, want, "{filter}, {stage}");
+                if at == 0 && !["buffered", "written"].contains(&stage) {
+                    // Row 13 is deleted, 11 updated to this tag, 40 inserted.
+                    assert_eq!(ids, ["5", "11", "21", "29", "37", "40"], "{stage}");
+                }
                 if stage == "buffered" {
                     before.push(want);
                 } else if stage != "compacted" && !filter.contains('(') && !filter.contains("LIKE")
