@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::blocks::MovedRows;
 use crate::engine::pg_compat::materialization;
 
 fn reserve_display_row(columns: usize, text: usize) -> Result<()> {
@@ -778,6 +779,7 @@ impl Engine {
         // then offset - is the order the ids were handed out in, which is what
         // keeps the merged segment byte-identical to the reference's.
         let rows = self.collect_compaction_rows(table, &layout, &sources)?;
+        let created = self.moved_row_stamps(table, rows.iter().map(|(seq, _)| *seq))?;
         // The new segment starts at its own row-id base (`segment_id << 32`).
         let base = (next_seg as usize) << 32;
         // Renumber through the transaction so WAL replay reproduces the
@@ -816,7 +818,11 @@ impl Engine {
         let (_, durability) = self
             .txn
             .commit_at_deferred_with(t, compact_ts, async |_txn| {
-                self.reset_compacted_table_state(table, &sources, next_seg, rows.len(), live_rows);
+                let moved = MovedRows {
+                    moved_ts: compact_ts,
+                    runs: created,
+                };
+                self.reset_compacted_table_state(table, &sources, next_seg, moved, live_rows);
                 if !rows.is_empty() {
                     self.rebase_compaction_appends(
                         table,
@@ -951,9 +957,11 @@ impl Engine {
         table: &str,
         sources: &std::collections::HashSet<u32>,
         next_seg: u32,
-        row_count: usize,
+        moved: MovedRows,
         live_rows: usize,
     ) {
+        let row_count = moved.runs.last().map_or(0, |(end, _)| *end);
+        let oldest = self.oldest_snapshot_ts();
         // Drop every source position that no compacted row reuses. The
         // destination positions are exactly `[base, base + rows.len())`; every
         // other key inside a merged segment is an old copy (including rows
@@ -966,6 +974,9 @@ impl Engine {
             let entry = tables.entry(key).or_default();
             entry.row_counter = Some((next_seg, row_count as u32, true));
             entry.write_batches = 1;
+            // The indexes name the moved rows by their new ids from here on.
+            entry.moved_rows.retain(|_, seen| seen.moved_ts > oldest);
+            entry.moved_rows.insert(next_seg, Arc::new(moved));
             // The merged rows all live in the new segment; their source segment
             // metas are garbage collected with the old row keys, while the
             // segments this compaction did not pick keep theirs.

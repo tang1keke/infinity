@@ -541,11 +541,23 @@ impl<'a> BlockCursor<'a> {
         // The same snapshot visibility as the projected scan:
         // `BlockVersion::Delete` hides a slot only when its delete committed
         // at or before `read_ts`, and a slot created after `read_ts` does not
-        // exist yet for this reader.
+        // exist yet for this reader. A row a compaction moved was created when
+        // its source row was, not when the merged block was written.
         let created_at = Engine::created_at(version, read_ts);
+        let mut moved = None;
         wanted.retain(|seq| {
-            let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
-            Engine::slot_visible(version, slot, created_at, read_ts)
+            let offset = *seq & 0xffff_ffff;
+            let slot = offset % DEFAULT_BLOCK_CAPACITY;
+            let mut created = created_at;
+            if slot >= created_at {
+                let moved =
+                    moved.get_or_insert_with(|| self.engine.moved_rows(&self.table, segment));
+                let moved_ts = moved.as_ref().and_then(|moved| moved.created_ts(offset));
+                if moved_ts.is_some_and(|ts| ts <= read_ts) {
+                    created = slot + 1;
+                }
+            }
+            Engine::slot_visible(version, slot, created, read_ts)
         });
         if wanted.is_empty() {
             return Ok(());

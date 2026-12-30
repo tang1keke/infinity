@@ -1035,6 +1035,29 @@ impl AppendView {
     }
 }
 
+/// When the rows of a merged segment were created, for statements older than
+/// the compaction that moved them.
+///
+/// The merged block carries only the compaction's commit ts. It hides the block
+/// from an older scan, which still reads the source segments, but an index names
+/// the moved rows by their new ids. In memory only: no snapshot outlives the
+/// process.
+pub(crate) struct MovedRows {
+    /// The compaction's commit ts.
+    pub(crate) moved_ts: u64,
+    /// `(end, create_ts)` runs over the segment's row offsets.
+    pub(crate) runs: Vec<(usize, u64)>,
+}
+
+impl MovedRows {
+    /// When the row at `offset` was created, `None` for a row the compaction
+    /// did not move.
+    pub(crate) fn created_ts(&self, offset: usize) -> Option<u64> {
+        let run = self.runs.partition_point(|(end, _)| *end <= offset);
+        self.runs.get(run).map(|(_, ts)| *ts)
+    }
+}
+
 /// A scan predicate the column reader applies itself: column `pos` between
 /// `lo` and `hi` (inclusive; either end open).
 ///

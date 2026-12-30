@@ -1308,6 +1308,78 @@ mod tests {
         assert_eq!(rows(&engine, q).await.len(), 120);
     }
 
+    /// An index lookup returns the rows a scan returns at the same snapshot.
+    /// A compaction moves the index entries to the merged rows, so an older
+    /// statement gets the new row ids: it must find the rows that moved, and
+    /// must not find a row inserted after its snapshot, whether that row is
+    /// written to its block or moved as well.
+    #[tokio::test]
+    async fn index_lookups_agree_with_a_scan_at_an_older_snapshot() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE mv (id INT, k VARCHAR, body VARCHAR);",
+            "CREATE INDEX mv_id ON mv (id) USING SECONDARY;",
+            "CREATE INDEX mv_k ON mv (k) USING SECONDARY;",
+            "CREATE INDEX mv_b ON mv (body) USING FULLTEXT;",
+            "INSERT INTO mv VALUES (1, 'x', 'word one'), (2, 'x', 'word two');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        e.flush().await.unwrap();
+        let older = e.txn.begin_visible_snapshot();
+        e.execute("INSERT INTO mv VALUES (3, 'x', 'word three');")
+            .await
+            .unwrap();
+
+        let table = "default_db.mv";
+        let queries = [
+            "SELECT id FROM mv WHERE body <> '';",
+            "SELECT id FROM mv WHERE k = 'x';",
+            "SELECT id FROM mv WHERE id >= 1 AND id < 9;",
+            "SELECT id FROM mv SEARCH MATCH TEXT (body, 'word', 10);",
+        ];
+        let parser::Statement::Delete { where_pred, .. } =
+            parser::parse_one("DELETE FROM mv WHERE k = 'x'").unwrap()
+        else {
+            panic!("expected DELETE");
+        };
+        // The second compaction moves rows the first one already moved.
+        for stage in ["written", "moved", "moved again"] {
+            if stage == "written" {
+                e.flush().await.unwrap();
+            } else {
+                e.compact_all_segments(table).await.unwrap();
+            }
+            for (read_ts, want) in [(older.begin_ts, 2), (u64::MAX, 3)] {
+                let ids: Vec<String> = (1..=want).map(|id| id.to_string()).collect();
+                for sql in queries {
+                    let run = async {
+                        let mut got = rows(&e, sql).await;
+                        got.sort();
+                        got.concat()
+                    };
+                    let got = if read_ts == u64::MAX {
+                        run.await
+                    } else {
+                        crate::engine::state::with_read_ts_override_async(read_ts, run).await
+                    };
+                    assert_eq!(got, ids, "{sql} {stage}, read_ts {read_ts}");
+                }
+                let found = crate::engine::state::with_read_ts_override_async(
+                    read_ts,
+                    e.rows_for_predicate(table, where_pred.as_ref()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(found.len(), want, "DELETE {stage}, read_ts {read_ts}");
+            }
+        }
+        drop(older);
+    }
+
     /// A cursor that snapshotted the block set **before** a compaction mirrored the
     /// merged segment still has to resolve the ids the merge renumbered to.
     ///

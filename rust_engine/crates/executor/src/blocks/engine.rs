@@ -8888,6 +8888,79 @@ impl Engine {
         })
     }
 
+    /// The creation stamps of `segment`'s rows, when a compaction wrote it.
+    pub(crate) fn moved_rows(&self, table: &str, segment: u32) -> Option<Arc<MovedRows>> {
+        let tables = self.tables.lock().unwrap();
+        let entry = tables.get(&self.table_key(table))?;
+        entry.moved_rows.get(&segment).cloned()
+    }
+
+    /// When the rows of `seqs`, in the order a compaction moves them, were
+    /// created, as `(end, create_ts)` runs over their new offsets. Everything
+    /// created up to the oldest snapshot still in use is visible to every
+    /// reader, so those rows need no stamp of their own.
+    pub(crate) fn moved_row_stamps(
+        &self,
+        table: &str,
+        seqs: impl Iterator<Item = usize>,
+    ) -> Result<Vec<(usize, u64)>> {
+        let oldest = self.oldest_snapshot_ts();
+        let db_id = self.database_id_of(table);
+        let table_id = self.table_meta(table)?.id;
+        let mut runs: Vec<(usize, u64)> = Vec::new();
+        let mut block = None;
+        for (offset, seq) in seqs.enumerate() {
+            let (segment, row) = ((seq >> 32) as u32, seq & 0xffff_ffff);
+            let at = (segment, (row / DEFAULT_BLOCK_CAPACITY) as u16);
+            if block.as_ref().is_none_or(|(seen, _, _)| *seen != at) {
+                let id = BlockId {
+                    db_id,
+                    table_id,
+                    segment_id: at.0,
+                    block_id: at.1,
+                };
+                let version = self.read_block_version(id);
+                block = Some((at, version, self.moved_rows(table, segment)));
+            }
+            let (_, version, moved) = block.as_ref().unwrap();
+            let created = moved
+                .as_ref()
+                .and_then(|moved| moved.created_ts(row))
+                .or_else(|| {
+                    let version = version.as_ref()?;
+                    Some(Self::slot_created_ts(version, row % DEFAULT_BLOCK_CAPACITY))
+                })
+                // Without a stamp a row counts as committed, as in
+                // `AppendView::covers`: hiding it would lose it.
+                .unwrap_or(0);
+            let created = if created <= oldest { 0 } else { created };
+            match runs.last_mut() {
+                Some((end, ts)) if *ts == created => *end = offset + 1,
+                _ => runs.push((offset + 1, created)),
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The oldest snapshot a running statement or transaction reads at, or the
+    /// next one when none runs.
+    pub(crate) fn oldest_snapshot_ts(&self) -> u64 {
+        let next = self.txn.current_ts().saturating_add(1);
+        let alive = Some(self.txn.oldest_alive_ts()).filter(|ts| *ts != 0);
+        [self.oldest_active_read_ts(), alive]
+            .into_iter()
+            .flatten()
+            .fold(next, u64::min)
+    }
+
+    /// The commit ts of the append that created `slot`.
+    fn slot_created_ts(version: &BlockVersionFile, slot: usize) -> u64 {
+        (0..version.created.len())
+            .filter_map(|index| version.created.get(index))
+            .find(|c| c.cumulative_row_count.max(0) as usize > slot)
+            .map_or(0, |c| c.create_ts)
+    }
+
     /// [`Self::pending_rows_of`] restricted to the id window `[first, last)`,
     /// in row-id order.
     /// How many rows sit in the append buffer - the rows written since the

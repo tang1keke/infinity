@@ -7181,6 +7181,7 @@ impl Default for TableEntry {
             mirror_epoch: 0,
             mirror_rows: None,
             block_written_ts: Default::default(),
+            moved_rows: Default::default(),
             patches: Default::default(),
         }
     }
@@ -7810,6 +7811,9 @@ pub(crate) struct TableEntry {
     /// received a delete would stay "touched" forever and be re-encoded on
     /// every checkpoint even when nothing moved.
     pub(crate) block_written_ts: HashMap<(u32, u16), u64>,
+    /// Creation stamps of the rows compactions moved, per merged segment, for
+    /// the statements that started before the compaction.
+    pub(crate) moved_rows: HashMap<u32, Arc<crate::blocks::MovedRows>>,
     /// In-place `UPDATE` cells committed since the blocks were written, shared
     /// behind an `Arc` so a decode fan-out can read the overlay without the
     /// table registry lock. See `blocks/patch.rs`.
