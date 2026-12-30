@@ -89,9 +89,9 @@ struct ScanPlanState {
     scan_catalog: Option<planner::index_scan::IndexCatalog>,
 }
 
-struct PreparedPlan {
+pub(crate) struct PreparedPlan {
     plan: LogicalPlan,
-    override_rows: Option<Vec<Vec<Value>>>,
+    pub(crate) override_rows: Option<Vec<Vec<Value>>>,
     override_block: Option<Batch>,
     search_arg: Option<(parser::SearchClause, Option<Expr>)>,
     is_search: bool,
@@ -7228,7 +7228,30 @@ impl Engine {
         Ok(())
     }
 
-    async fn prepare_plan_inputs(
+    /// The rows a plain SELECT with `ROW_ID()` or a timestamp column scans.
+    ///
+    /// The filter is decided from its own columns first, so the other columns
+    /// are decoded for the matching rows only. The plan still applies it. A
+    /// filter the mask does not cover reads every row, as before.
+    async fn hidden_column_rows(
+        &self,
+        table: &str,
+        schema: &[String],
+        where_pred: Option<&Predicate>,
+        wanted: Option<&[usize]>,
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
+        let filter = where_pred.and_then(|pred| planner::predicate_expr(pred, schema).ok());
+        if let Some(filter) = filter {
+            let mask = self.columnar_mask_rows(table, &[&filter]).await?;
+            if let Some(rows) = mask.as_deref().and_then(common::RowMask::rows) {
+                let ids: Vec<u64> = rows.iter().collect();
+                return self.fetch_some_rows_with_ids_wanted(table, &ids, wanted);
+            }
+        }
+        self.fetch_rows_with_ids_wanted(table, &[], wanted).await
+    }
+
+    pub(crate) async fn prepare_plan_inputs(
         &self,
         stmt: &Statement,
         cte_scope: &mut HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
@@ -7445,7 +7468,7 @@ impl Engine {
                     Default::default()
                 };
                 let rows = self
-                    .fetch_rows_with_ids_wanted(table, &[], wanted.as_deref())
+                    .hidden_column_rows(table, &schema, where_pred.as_ref(), wanted.as_deref())
                     .await?;
                 let mut out = Vec::with_capacity(rows.len());
                 for (seq, mut row) in rows {
